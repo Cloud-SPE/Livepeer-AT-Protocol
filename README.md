@@ -31,7 +31,7 @@ Applications built on Livepeer Builder Core need to know which orchestrators ser
 Neither application can share what it learns. Neither can check what an orchestrator claims about itself.
 
 The data needed to do better already exists, but each party keeps its share privately:
-- orchestrators export detailed metrics per application and runner to their own monitoring;
+- orchestrators export detailed metrics per runner app and runner to their own monitoring;
 - remote signers record every payment they sign into their operators' Batteries ledgers;
 - Builder Core records the outcome and cost of every call an application makes.
 
@@ -49,7 +49,7 @@ We propose that each party publish what only it can see, so that anyone can coll
    - independent test traffic.
 
    Anyone may compute scores from the public records, and every score must be recomputable from them. Labelers publish judgments, such as approval of an orchestrator for a workload. Applications choose which labelers to trust.
-4. **Scores reach orchestrator selection gradually, through places that already exist.** These places are Builder Core's discovery source and selection policy, and the remote signer's discovery list. Scores begin in a shadow phase that measures whether they predict real outcomes. They then become a filter, and only then a weight in selection.
+4. **Scores reach orchestrator selection gradually, through places that already exist.** These places are Builder Core's discovery source and selection policy, the remote signer's discovery list and livepeer-node's discovery service ([§7.2](#72-where-scores-enter-selection)). Scores begin in a shadow phase that measures whether they predict real outcomes. They then become a filter, and only then a weight in selection.
 
 We are asking for feedback on the design before anything is built. The questions we most want answered are in [§14](#14-questions-for-reviewers).
 
@@ -59,7 +59,7 @@ We are asking for feedback on the design before anything is built. The questions
 
 ### 1.1 How data is collected today
 
-Every component in the new stack records something useful. None of it leaves the party that recorded it.
+Every component in the stack records something useful. None of it leaves the party that recorded it.
 
 | Component | What it records | Where it goes |
 |---|---|---|
@@ -87,7 +87,7 @@ Selection uses none of this data.
 - Builder Core orders candidates by free capacity, then fails over when a runner refuses or cannot be reached.
 - Applications narrow the candidates with allowlists they maintain by hand.
 
-Nothing in the stack scores orchestrators today, and the design keeps it that way: no single party's score is authoritative. The goal is to give selection the evidence it lacks without creating a central scoring authority.
+Nothing in the stack scores orchestrators today. The goal is to give selection the evidence it lacks without creating a central scoring authority: anyone may publish scores, and no single party's score is authoritative.
 
 ### 1.3 What the design must achieve
 
@@ -145,7 +145,7 @@ flowchart TB
 ```
 
 - **Layer 1, the chain,** is the authority on who participates and who paid whom. Nothing in this proposal changes it.
-- **Layer 2, the repositories,** holds what each participant claims. Every record is signed by its author and can be collected by anyone.
+- **Layer 2, the repositories,** holds what each participant claims. Every record is signed and can be collected by anyone, and records from orchestrators and gateways also carry their author's own signature.
 - **Layer 3, the aggregators, scorers and labelers,** decides what is probably true by checking layer 2 claims against each other and against layer 1. Its outputs are also signed and attributable.
 
 On-chain data is never copied into AT Protocol as a source of truth. Records in layer 2 refer to on-chain facts, such as addresses, rounds and ticket values, and layer 3 joins the two.
@@ -183,9 +183,9 @@ flowchart LR
   - it sits in front of them as a reverse proxy;
   - it issues a payment challenge to each new client session;
   - it credits tickets and charges for the work, per second or per call;
-  - it redeems winning tickets on-chain.
+  - it redeems winning tickets on-chain, itself or through a remote redeemer.
 
-  It no longer does GPU work itself.
+  It does no GPU work itself.
 - **Discovery services** poll orchestrators' `/discovery` endpoints and serve the merged inventory. One of them, `livepeer-onchain-discovery`, finds orchestrators through the `AIServiceRegistry` on-chain.
 - **The gateway** is a remote signer together with the Ethereum address that holds its ticket deposit and reserve. It signs tickets for applications after Batteries authorizes each application's API key. Applications hold no Ethereum key.
 - **The application**, through Builder Core, does the following:
@@ -346,32 +346,64 @@ Several words mean different things in different parts of the Livepeer stack. Th
 
 Each party runs its existing software, one telemetry agent and one repository. Everything else is shared, and anyone may run copies of it. Ports are livepeer-node's defaults, which listen on loopback unless the operator chooses otherwise.
 
-```text
-PARTY-OWNED: existing software, one agent and one repository per party
+```mermaid
+flowchart TB
+  subgraph ORCH["Orchestrator host"]
+    RUN["Live Runners"]
+    ON["livepeer-node orchestrator<br/>:8935 discovery · proxy · 402 challenges<br/>:8936 metrics"]
+    RED["Redeemer<br/>local or remote"]
+    OAG["Agent · orchestrator mode<br/>signs with an operating key"]
+  end
+  subgraph GWY["Gateway · payment operator"]
+    SIG["livepeer-node remote signer<br/>:8937"]
+    BAT["Batteries<br/>auth webhook · ledger · Kafka broker<br/>chain listener · management API"]
+    GAG["Agent · gateway mode<br/>read-only Kafka user<br/>signs with an operating key"]
+  end
+  subgraph APPL["Application"]
+    VIEW["Attested discovery view"]
+    BCO["Builder Core · work or both<br/>events feed · selection policy plugin"]
+    AAG["Agent · application mode<br/>auditor key"]
+  end
+  PROBE["Prober<br/>Builder Core app · agent in prober mode<br/>canary monitoring"]
+  REPOS[("Repositories<br/>agent-hosted, community PDS or own PDS,<br/>chosen freely by each party")]
+  subgraph SHARED["Shared: anyone may run copies, Cloud SPE runs the first"]
+    REL["Relays"]
+    TAP["Tap"]
+    AGG["Aggregator<br/>ingest · identity, with ERC-1271 · chain indexer<br/>store · corroboration · read API"]
+    SCO["Scorers"]
+    LAB["Labelers"]
+    MIR["Mirrors and cold archive"]
+    CPDS["Community PDS"]
+  end
+  subgraph EXT["External"]
+    ARB[("Arbitrum<br/>BondingManager · ServiceRegistry · AIServiceRegistry<br/>TicketBroker · RoundsManager")]
+    PLC["PLC directory"]
+    DNS["DNS _lexicon records"]
+  end
 
-[Orchestrator host]                [Gateway: payment operator]        [Application]
- livepeer-node orchestrator         livepeer-node remote signer :8937  Builder Core (work or both)
-   :8935 /discovery, proxy, 402     Batteries: auth webhook, ledger,     /v1/events, auditor key
-   :8936 /metrics                     Kafka broker, chain listener,      SelectionPolicy plugin
- Live Runners (register, heartbeat)   management API                     attested discovery view
- redeemer, local or remote
- agent: orchestrator mode           agent: gateway mode,               agent: application mode
-   signs with an operating key        read-only Kafka user,
-                                      signs with an operating key
-        |                                   |                                  |
-        v                                   v                                  v
- repository: agent-hosted, community PDS or own PDS, chosen freely by each party
-
-[Prober] a Builder Core application, an agent in prober mode, and canary monitoring
-
-SHARED: anyone may run copies; Cloud SPE runs the first
- relays -> Tap -> aggregator: ingest | identity (bindings vs chain, ERC-1271) | chain indexer
-                              | store | corroboration (rand hash, anchors) | read API
- scorers -> score records     labelers -> signed labels     mirrors and cold archive
- community PDS
-
-EXTERNAL: Arbitrum (BondingManager, ServiceRegistry, AIServiceRegistry, TicketBroker,
-          RoundsManager) | PLC directory | DNS _lexicon records
+  RUN -.->|"register and heartbeat"| ON
+  ON -->|"winning tickets"| RED
+  OAG -->|"reads metrics and discovery"| ON
+  SIG -->|"signing events"| BAT
+  GAG -->|"reads"| BAT
+  AAG -->|"reads events"| BCO
+  VIEW -->|"LPB_DISCOVERY_URL"| BCO
+  OAG --> REPOS
+  GAG --> REPOS
+  AAG --> REPOS
+  PROBE --> REPOS
+  CPDS -.->|"can host"| REPOS
+  REPOS -.-> REL
+  REL --> TAP --> AGG
+  REL -.-> MIR
+  ARB --> AGG
+  RED -->|"redeem"| ARB
+  AGG --> SCO
+  AGG --> LAB
+  SCO -->|"signed scores"| VIEW
+  LAB -->|"signed labels"| VIEW
+  AGG -.->|"resolve DIDs"| PLC
+  AGG -.->|"resolve Lexicons"| DNS
 ```
 
 - **Work path,** unchanged: the application finds runners through discovery, answers the orchestrator's 402 payment challenge with tickets from its gateway's signer once Batteries authorizes its API key, and calls the runner through the orchestrator's proxy.
@@ -454,6 +486,8 @@ The **binding record** is an EIP-712 message signed by the participant's on-chai
 - a validity window of at most a year;
 - a nonce that increases with each new binding, so the newest binding for an address wins even if older ones remain in other repositories.
 
+Publishing a binding needs no transaction and no governance action.
+
 AT Protocol signs commits with the key of whichever server hosts the repository. That key cannot be trusted on its own, because a community PDS holds the keys of every account it hosts. Every record that an orchestrator or gateway publishes, other than the binding itself, therefore carries its own signature, `agentSig`, made by one of the binding's operating keys. An aggregator accepts such a record only if all of these hold:
 1. The record is in the repository of the DID that the binding names.
 2. Its signature comes from an operating address that the binding lists.
@@ -465,13 +499,11 @@ A record's time is when an independent relay or mirror first saw it, because any
 
 Because trust rests on each record's signature rather than on its host, a participant can host its repository anywhere, and move it without a new binding: a `did:plc` keeps its DID when it moves, and the operating keys stay with the participant. A host can withhold or delete records, but cannot forge them. Missing windows and the mirrors ([§9](#9-keeping-history)) reveal withholding. A new binding is needed only to change operating keys, or when the old one expires.
 
-No transaction and no governance action is required.
-
 - **Orchestrators.** On livepeer-node, the registered address is the ticket recipient. On livepeer-node's main branch (#149, not yet released), the registered wallet must be kept off the working machine, and the documentation recommends a hardware wallet or a Safe multisig. The node may hold no wallet at all, and send its winning tickets to a remote redeemer that pays the gas.
   - The binding therefore lists dedicated operating keys with no funds. The agent signs records with one, and the node signs its runner records and payment challenges with one ([§6.2](#62-signed-offers)). The registered key never needs to be online.
   - The registered key signs the binding once a year. For an ordinary account, such as a hardware wallet, aggregators recover the signer with `ecrecover`. A Safe signs through its contract, so aggregators check its binding with ERC-1271 when they first see it, and record the block at which it was valid. A later change of the Safe's owners does not undo a binding it already signed; the new owners sign a binding with a higher nonce.
 - **Gateways.** The sender key is always online, because the signer uses it to sign every ticket. It can therefore sign the binding directly. The gateway's agent signs records with a separate operating key with no funds, which the binding lists.
-- **Applications** have no on-chain address and need no binding, and their records need no `agentSig`. Their records name the gateway that paid for each session. Corroboration through rand hashes needs nothing from the gateway beyond its own digests, so a gateway never has to name the applications it serves.
+- **Applications** have no on-chain address and need no binding, and their records need no `agentSig`. An application that runs its own gateway is the exception: its repository holds the gateway's binding, so it signs all its records. Their records name the gateway that paid for each session. Corroboration through rand hashes needs nothing from the gateway beyond its own digests, so a gateway never has to name the applications it serves.
 
 `did:web` is not the default because most orchestrators cannot use it. AT Protocol allows `did:web` only on port 443 with a valid certificate. Orchestrators commonly serve on ports such as 8935, and in samples of registered service URIs, about half used bare IP addresses.
 
@@ -497,7 +529,7 @@ We propose two changes:
 
 Records identify an app registration by its app ID. The ID appears in the app's URL, so the orchestrator's metrics and Builder Core's attempts both carry it, and their records match on it. Where it appears varies: most apps use `/apps/{id}/…`, but single-shot apps behind the orchestrator's proxy use `/run/{id}`, or a URL template that puts the ID in a hostname label or the final path segment. Consumers therefore map each runner URL to its app ID through the orchestrator's inventory record or discovery response, never by parsing a path. Runner IDs stay out of published records, which only group the apps that share a runner.
 
-Labels and approvals should attach to the orchestrator, runner app and model version instead. The agent therefore also writes one small `orch.offering` record for each work key the orchestrator offers, so that a label has a subject to attach to. livepeer-node generates app IDs unless a runner keeps them, and holds runner credentials only in memory, so an app's ID can change when its runner restarts.
+livepeer-node generates app IDs unless a runner keeps them, and holds runner credentials only in memory, so an app's ID can change when its runner restarts. Labels and approvals should therefore attach to the orchestrator, runner app and model version. The agent writes one small `orch.offering` record for each work key the orchestrator offers, so that a label has a subject to attach to.
 
 ---
 
@@ -557,7 +589,7 @@ Repositories cannot hold every event, and they should not: raw events contain se
 
 ### 5.4 One job family, many runner apps
 
-The new stack has one job family, the Live Runner. Records describe work with a **work key**: the runner app, the model and the version. Runners differ in mode (single-shot or persistent) and transport (HTTP, server-sent events, WebSocket or trickle). The core measurements are the same for all of them.
+The stack has one job family, the Live Runner. Records describe work with a **work key**: the runner app, the model and the version. Runners differ in mode (single-shot or persistent) and transport (HTTP, server-sent events, WebSocket or trickle). The core measurements are the same for all of them.
 
 | Measured by | Measurements |
 |---|---|
@@ -595,7 +627,7 @@ livepeer-node draws a new secret for every challenge and every refresh, so one r
 
 The rand hash makes a good join key for four reasons:
 
-- **No single party chooses it.** It is generated with a fresh random seed and committed before any ticket is signed. A fabricated value matches no orchestrator's record and no redemption. By contrast, a client can forge the manifest ID, which is why Builder Core no longer uses it as its cost key.
+- **No single party chooses it.** It is generated with a fresh random seed and committed before any ticket is signed. A fabricated value matches no orchestrator's record and no redemption. By contrast, a client can forge the manifest ID, which is why Builder Core does not use it as its cost key.
 - **All three parties already hold it.** The orchestrator created it. The signer reports it as `pm_session_id` in every event. Builder Core can read it from the signer's response state, which it already decodes; recording it on each attempt is a small change in A0.
 - **It reveals no content.** It says nothing about the application, the customer or the request.
 - **It is safe to publish.** A hash does not reveal the secret behind it, so publishing it lets no one predict or claim a win.
@@ -757,10 +789,17 @@ Before any score influences selection, we need evidence that the new pipeline me
 - **The existing way.** The record that each participant already keeps locally: the Batteries ledger, Builder Core's attempts and cost classification, the orchestrator's metrics, and the chain.
 - **The new way.** An aggregator's computation from published records alone.
 
-```
-                  ┌─► Batteries · Builder Core · node metrics · chain ──────────► measurements  (existing)
-Pilot participant ┤
-                  └─► summaries in its repository ─► aggregator ────────────────► measurements  (new)
+```mermaid
+flowchart LR
+  P["Pilot participant"]
+  E["Its own records<br/>Batteries · Builder Core · node metrics · chain"]
+  S["Summaries in its repository"]
+  AG["Aggregator"]
+  M1["Measurements, the existing way"]
+  M2["Measurements, the new way"]
+  P --> E --> M1
+  P --> S --> AG --> M2
+  M1 -.->|"must agree"| M2
 ```
 
 If the new path is built correctly, the two agree. The table below shows what a comparison for one day, one gateway, one application and one orchestrator might look like. The numbers are invented for illustration.
@@ -896,7 +935,7 @@ Delivery proceeds in steps, each ending on a test with numbers ([implementation 
 - **A0 needs no upstream change.** It covers:
   - the telemetry agent;
   - gateway ledger digests from signer events and Batteries;
-  - application observations from Builder Core's events feed, with each attempt's rand hash, which Builder Core reads from the signer's response;
+  - application observations from Builder Core's events feed, with each attempt's rand hash, which Builder Core records from the signer's response after a small change;
   - orchestrator quality rows scraped from livepeer-node's existing metrics;
   - probes, the chain indexer, a relay and the aggregator;
   - a shadow scorer.

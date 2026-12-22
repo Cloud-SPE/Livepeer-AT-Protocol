@@ -386,7 +386,7 @@ The canary service is a separate deployment from the prober, so evidence of use 
 
 ### 3.4 How the pieces interact
 
-[Appendix D](appendix-d-sequence-diagrams.md) traces each flow for the new stack, and marks every step as existing today, needing an upstream change, or new.
+[Appendix D](appendix-d-sequence-diagrams.md) traces each flow, and marks every step as existing today, needing an upstream change, or new.
 
 ---
 
