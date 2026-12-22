@@ -1,16 +1,10 @@
 # Appendix B: Change list
 
-*Companion to [Operator-Owned Telemetry for the Livepeer Network](README.md). Revised 2026-11-03 for the stack that replaces go-livepeer, and updated 2026-11-04 for livepeer-node's app registrations and Builder Core's M3 work. The go-livepeer version remains in git history.*
+*Companion to [Operator-Owned Telemetry for the Livepeer Network](README.md).*
 
-*Code references are to these commits:*
-- *livepeer/node at `833dc2e` (upstream main, 2026-11-04), which added app registrations (#44);*
-- *Clearinghouse Batteries at `d47d1ff`;*
-- *livepeer-builder (Builder Core) at `3520a38` (`releases/m3`, 2026-11-03);*
-- *livepeer-python-gateway at `2017a80` (upstream main).*
+*Status: proposal for discussion. Last updated 22 December 2026.*
 
-*Line numbers will drift; function names are the durable reference.*
-
-*The newest livepeer-node release, v1.0.6 (2026-10-27), predates both the metrics this design reads and app registrations. Everything below that cites livepeer-node assumes the first release after it.*
+*Code references are to livepeer-node `cadae5c` (upstream main: v1.0.13 plus #146, #147 and #149), Clearinghouse Batteries `c2a5aaa` (v0.0.4), livepeer-python-gateway `cd0fdd9` (upstream main) and Builder Core v0.4.2. Line numbers will drift; function names are the durable reference.*
 
 Changes are grouped by component. Each is marked with the phase that needs it:
 - **A0** needs no change to software the pilot does not control. Builder Core belongs to the Network Engineering SPE, so its small additions count as A0.
@@ -19,40 +13,42 @@ Changes are grouped by component. Each is marked with the phase that needs it:
 
 Changes marked **standalone** are useful even if the rest of the proposal is never built. They make good first contributions.
 
+Everything below that cites livepeer-node assumes v1.0.7 or later, the first release with its metrics and with app registrations (#44).
+
 ## B.1 Summary
 
 | Component | Already provides | Needs | Phase |
 |---|---|---|---|
 | livepeer-node orchestrator | Metrics per app registration and runner: calls by outcome, header latency, bytes, reservations, session ends by cause, payment counters | A session outbox; signed runner records; signed payment challenges | A1 |
-| livepeer-node remote signer | One `create_signed_ticket` event per signing, with the rand hash as `pm_session_id` | Face value and win probability in each event; verification of signed challenges | A1 |
-| livepeer-node discovery service | Merged runner inventory, keeping complete runner records | Nothing | — |
-| Clearinghouse Batteries | The signer's event log, a ledger, settlement matching by rand hash | The rand hash and a client tag on usage rows | A1 |
-| Builder Core | Attempts with outcomes, call timings to the response header, failover and cost classes; an events feed in M4 (ISS-46) | First-byte time on streams; the rand hash on attempt sessions; a selection policy plugin | A0, A1 |
-| Python SDK | Tries runners in the order discovery returns them | Verification of signed runner records and challenges | A1 |
+| livepeer-node remote signer | One `create_signed_ticket` event per signing, with the rand hash as `pm_session_id` | Face value and win probability in each event; keeping runner signatures; verification of signed challenges | A1 |
+| livepeer-node discovery service | Merged runner inventory, keeping each runner record's raw JSON | Nothing | — |
+| Clearinghouse Batteries | The signer's event log, with read-only Kafka credentials; a ledger; settlement matching by rand hash | The rand hash and a client tag on usage rows | A1 |
+| Builder Core | Attempts with outcomes, call timings to the response header, failover and cost classes; the events feed; the signer's state, which holds the rand hash | First-byte time on streams; the rand hash on attempt sessions; a selection policy plugin; then the client tag and runner signatures | A0, A1 |
+| Python SDK | Tries runners in the order discovery returns them, keeping each runner's raw JSON | Verification of signed runner records and challenges | A1 |
 | Telemetry agent | — | New ([§B.8](#b8-the-telemetry-agent)) | A0 |
 
 ## B.2 livepeer-node: orchestrator
 
 ### B.2.1 Nothing for A0
 
-The metrics added upstream in October 2026 (`docs/metrics.md`) provide everything the runner rows of `orch.serviceReport` need ([Appendix A §A.10](appendix-a-record-schemas.md#a10-networklivepeerorchservicereport)). The agent scrapes the orchestrator's loopback metrics listener, `127.0.0.1:8936` by default, so it runs on the same host or is granted access.
+The metrics livepeer-node ships from v1.0.7 (`docs/metrics.md`) provide everything the runner rows of `orch.serviceReport` need ([Appendix A §A.9](appendix-a-record-schemas.md#a9-networklivepeerorchservicereport)). The agent scrapes the orchestrator's loopback metrics listener, `127.0.0.1:8936` by default (`orchestrator/app.go:43`), so it runs on the same host or is granted access.
 
-Two caveats. The metrics are not yet in a release: v1.0.6 predates them, so orchestrators need the next release. And since #44, every app family carries `app`, `app_id` and `runner_id`. The agent's metrics adapter is written for those labels, and its contract test pins the release that first ships them.
+Since #44, every app family carries `app`, `app_id` and `runner_id`. The agent's metrics adapter is written for those labels, and its contract test pins v1.0.7, the first release that ships them.
 
 ### B.2.2 Session outbox — A1, standalone
 
-**Today.** Payment state lives in `PaymentEngine` (`orchestrator/payment_engine.go`):
-- `MakeChallenge` (line 81) and `RefreshChallenge` (line 164) issue ticket parameters, each with a fresh rand hash;
-- `Receive` (line 220) validates tickets and credits their expected value;
-- `Charge` (line 325) debits the session.
+**Today.** Payment state lives in `PaymentEngine` (`orchestrator/payment_engine.go`), keyed by manifest:
+- `MakeChallenge` (line 111) and `RefreshChallenge` (line 208) issue ticket parameters, each with a fresh seed and rand hash (lines 150–156);
+- `Receive` (line 267) validates tickets and credits their expected value;
+- `Charge` (line 434) debits the session.
 
-Since #44, the payment engine is keyed by app registration: `MakeChallenge` and `Receive` take the app ID.
+`Server.challenge` (`orchestrator/payment.go:25`) opens each payment session under a manifest ID the orchestrator generates, and requires the payer's address in `Livepeer-Payer-Address` (line 34). The session keeps the app ID and the payer it was issued for, and `Receive` accepts only payments that match both.
 
-Every session ends in `Registry.releaseLocked` (`orchestrator/registry.go:787`), which records the end reason. `Server.ChargePaidSessions` (`orchestrator/payment.go`) ends sessions whose charge fails, with `billing_error` or `insufficient_balance`.
+Every session ends in `Registry.releaseLocked` (`orchestrator/registry.go:864`), which records the end reason, such as `idle_timeout`. `Server.ChargePaidSessions` (`orchestrator/payment.go:267`) ends sessions whose charge fails, with `billing_error` or `insufficient_balance`.
 
 Nothing keeps a record per session after it ends. The metrics deliberately omit session IDs and payers from their labels.
 
-**Change.** Write one durable record per payment session when the session ends. A payment session is one rand hash, so a session refreshed with HTTP 480 produces one record per rand hash. Keep the records in a table in the orchestrator's existing payment store (`RedeemerDB`, default `payments.sqlite`), and serve them on the loopback metrics listener:
+**Change.** Write one durable record per payment session when the session ends. A payment session is keyed by its manifest and charged per manifest, but each challenge and each HTTP 480 refresh draws a new rand hash, so one session spans several. The record is keyed by manifest and lists every rand hash the session used. Keep the records in a table in the orchestrator's payment store, the SQLite file that `--redeemer-db` names (`RedeemerDB`, `orchestrator/app.go:59`), and serve them on the loopback metrics listener:
 
 ```
 GET /sessions?after=<cursor>&limit=<n>   →   {"sessions": [...], "next_cursor": "..."}
@@ -60,8 +56,9 @@ GET /sessions?after=<cursor>&limit=<n>   →   {"sessions": [...], "next_cursor"
 
 | Field | Meaning |
 |---|---|
-| `rand_hash` | The recipient rand hash of the challenge |
-| `payer` | The ticket sender address |
+| `manifest_id` | The session's key, generated by the orchestrator |
+| `rand_hashes` | Every recipient rand hash the session's challenge and refreshes issued, in order |
+| `payer` | The address the challenge was issued to, from `Livepeer-Payer-Address`. Every payment in the session must come from it. |
 | `app`, `app_id`, `runner_id`, `version`, `mode` | The app registration, as in the metrics labels, with the version the session was admitted under |
 | `started_at`, `ended_at` | Unix milliseconds |
 | `tickets_accepted`, `tickets_rejected`, `tickets_winning` | Counts |
@@ -72,32 +69,37 @@ GET /sessions?after=<cursor>&limit=<n>   →   {"sessions": [...], "next_cursor"
 
 The records follow the metrics' conventions:
 - fixed fields only;
-- nothing supplied by the request, so no manifest IDs, paths, headers or error text;
+- no free text from the request, so no paths, headers or error text. The payer is the address the challenge requires and every payment confirms;
 - served on loopback only.
 
 Since #44, a session keeps the endpoint, app settings and price it was admitted with, even if its app is later updated or drains away. The record carries those pinned values, not the app's current ones.
 
-Retention is configurable, seven days by default. Delivery is at least once: readers keep their cursor and drop duplicates by rand hash.
+Retention is configurable, seven days by default. Delivery is at least once: readers keep their cursor and drop duplicates by manifest ID.
 
 **Why it is standalone.** It gives an operator revenue per payer, and a record to settle a dispute with a gateway. The metrics cannot provide either.
 
 ### B.2.3 Signed runner records — A1, standalone
 
-**Today.** `Server.discovery` (`orchestrator/http.go:320`) serves `Registry.Discovery` (`orchestrator/registry.go:581`). Each entry's `address` is the orchestrator's HTTP(S) base URL. Each runner record is one ready app registration, and its URL carries the app ID. Nothing in the response names the orchestrator's Ethereum address or the runner behind each app, and nothing is signed.
+**Today.** `Server.discovery` (`orchestrator/http.go:390`) serves `Registry.Discovery` (`orchestrator/registry.go:634`). Each entry's `address` is the orchestrator's HTTP(S) base URL, and its `orchestrator` field is the orchestrator's Ethereum address (#123). Each runner record is one ready app registration. Its `url` holds the app ID in one of three forms (`Registry.proxyURL`, `orchestrator/proxy.go:32`):
+- `/apps/{app_id}/…` for most apps;
+- `/run/{app_id}` for a proxied single-shot app;
+- a hostname label or final path segment, when the operator sets `--proxy-url-template`.
 
-**Change.** Add two fields to each runner record:
-- `orchestrator_address`: the registered address;
-- `signature`: an EIP-712 signature by the node's keystore account over the record ([§B.10](#b10-signed-structures)).
+Consumers therefore map a runner URL to its app ID through the orchestrator's inventory or discovery, never by parsing a path. Nothing in the response names the runner behind each app, and nothing is signed.
 
-**Why each runner record is signed, not the whole response.** Discovery services and signers merge runners from many sources and choose each runner by its newest `observed_at`. A signature over the whole response would not survive that merge. Discovery already "preserves complete runner records", so a per-record signature passes through unchanged. Builder Core's discovery service does too: since #87 it re-serves each runner record as the JSON text it received.
+**Change.** Add a `signature` to each runner record: an EIP-712 signature over the record ([§B.10](#b10-signed-structures)) by an operating key that the orchestrator's binding lists. The key is dedicated and holds no funds. It is never the registered key, which #149 keeps off the working machine, nor a wallet that redeems tickets. A node that sends its winning tickets to a remote redeemer holds no wallet at all, so it keeps this key for signing alone.
+
+**Why each runner record is signed, not the whole response.** Discovery services and signers merge runners from many sources and choose each runner by its newest `observed_at`. A signature over the whole response would not survive that merge. The discovery service keeps each runner record's raw JSON (`discoveryRunner`, `discovery/server.go:179`), so a per-record signature passes through it unchanged. Two readers re-encode runner records and drop the fields they do not know, so both must learn to keep the signature: the remote signer (B.3.4) and Builder Core's discovery reader (B.6.6). The SDK already keeps each runner's raw JSON (B.7).
 
 **Cost.** One signature per runner per response. At typical inventory sizes and five-minute polling, this is negligible. A busy orchestrator can cache signatures for the second in which `observed_at` was stamped.
 
 ### B.2.4 Signed payment challenges — A1
 
-**Today.** `Server.challenge` (`orchestrator/payment.go:23`) returns the 402 challenge built by `MakeChallenge`: the ticket parameters (`payment_params`), the orchestrator's URL, the manifest ID and a payment URL that names the app ID. The 480 refresh returns a new one. Neither is signed.
+**Today.** `Server.challenge` (`orchestrator/payment.go:25`) returns the 402 challenge built by `MakeChallenge`. It holds the ticket parameters (`payment_params`, an encoded `OrchestratorInfo`), the orchestrator's URL, the manifest ID and a payment URL that names the app ID. The 480 refresh returns a new one.
 
-**Change.** Sign each challenge with the node account, covering:
+Since #129, the ticket parameters are authenticated by an HMAC that only the node can check (`Auth` in `OrchestratorInfo`, `orchestrator/payment_engine.go:159`). It stops a client from altering the terms, but it is not a public signature: no payer or third party can verify it.
+
+**Change.** Sign each challenge with an operating key of the same kind as B.2.3: dedicated, holding no funds, and listed in the orchestrator's binding. The signature covers:
 - the app ID;
 - the price and unit;
 - the ticket parameters, including the rand hash;
@@ -105,11 +107,11 @@ Retention is configurable, seven days by default. Delivery is at least once: rea
 
 The structure is in [§B.10](#b10-signed-structures). Because the challenge carries the rand hash, the signature ties a price commitment to the payments made under it, and to every published record about that session.
 
-**Where the signature travels.** The client forwards only the ticket parameters and the app name to its signer (`paymentRequest` in `signer/service.go`), not the whole challenge. The signature and the signed fields must therefore travel inside the ticket parameters, or the SDK must forward them, for the signer to verify them (B.3.3).
+**Where the signature travels.** The client forwards the challenge's `OrchestratorInfo`, the manifest ID and the app name to its signer (`paymentRequest`, `signer/service.go:35`), but not the rest of the challenge. A signature and signed fields that travel inside `OrchestratorInfo` therefore reach the signer with no SDK change (B.3.3).
 
 ### B.2.5 Stable runner identity — B, standalone
 
-Since #44, a runner sends a full snapshot of its apps with each heartbeat (`Registry.Heartbeat`, `orchestrator/registry.go:396`). Each app has its own registration ID, unique on the node. The runner may supply its own runner and app IDs; otherwise livepeer-node generates short `app-` IDs, and the runner must send them back in later snapshots to keep them. Authentication stays per runner: the node issues one credential after registration and keeps it in memory only. A runner that restarts without its saved IDs therefore brings the same apps back under new IDs, and an orchestrator that restarts forgets every runner's credential.
+Since #44, a runner sends a full snapshot of its apps with each heartbeat (`Registry.Heartbeat`, `orchestrator/registry.go:419`). Each app has its own registration ID, unique on the node. The runner may supply its own runner and app IDs; otherwise livepeer-node generates short `app-` IDs, and the runner must send them back in later snapshots to keep them. Authentication stays per runner: the node issues one credential after registration and keeps it in memory only. A runner that restarts without its saved IDs therefore brings the same apps back under new IDs, and an orchestrator that restarts forgets every runner's credential.
 
 Persisting the credential, and the IDs it owns, would let pool operators track members and their apps across restarts. The pilot does not depend on it: labels and approvals attach to work keys, not to app or runner IDs.
 
@@ -117,7 +119,7 @@ Persisting the credential, and the IDs it owns, would let pool operators track m
 
 ### B.3.1 Nothing for A0
 
-Each `create_signed_ticket` event (`signer/events.go`) already carries every field the A0 ledger digest needs:
+Each `create_signed_ticket` event (`signedTicketEvent`, `signer/events.go:27`) already carries every field the A0 ledger digest needs:
 - `orch_address` and `orch_url`;
 - `app`;
 - `pm_session_id`, the rand hash;
@@ -128,13 +130,13 @@ Each `create_signed_ticket` event (`signer/events.go`) already carries every fie
 
 Add `face_value` and `win_prob` to `signedTicketEvent`. They give the expected value the signer committed, which can differ from the fee it computed for the work.
 
-An earlier draft also added the runner ID. The signer cannot supply it: the client sends it the ticket parameters, the app name and the manifest ID, and none of them names the app registration. Adding it would need an SDK change as well, so it is left out. Payments are attributed to an app registration through the orchestrator's session outbox (B.2.2), joined on the rand hash. Once challenges are signed and carry the app ID (B.2.4), the signer can record it from the challenge it verifies.
+The change adds no runner or app ID, because the signer cannot supply one. The client sends it the ticket parameters, the app name and the manifest ID (`paymentRequest`), and none of them names the app registration. Adding one would need an SDK change as well. Payments are attributed to an app registration through the orchestrator's session outbox (B.2.2), joined on the rand hash. Once challenges are signed and carry the app ID (B.2.4), the signer can record it from the challenge it verifies.
 
 This is the smallest change in the list. We suggest proposing it first.
 
 ### B.3.3 Verify signed challenges — A1
 
-The signer receives the challenge's ticket parameters in `POST /generate-live-payment` before it signs any ticket. When the challenge is signed, and its signature reaches the signer as B.2.4 describes:
+The signer receives the challenge's `OrchestratorInfo` in `POST /generate-live-payment` (`signer/service.go:163`) before it signs any ticket. When the challenge is signed, and its signature reaches the signer as B.2.4 describes:
 1. Verify the signature.
 2. Record `offer_hash` and `offer_signer` in the event.
 
@@ -142,13 +144,15 @@ The signer cannot read AT Protocol repositories in its request path. It therefor
 
 Rejecting unsigned or mismatched challenges is a Phase B option. It would need a local map of operating addresses, which the attested discovery view can serve.
 
-### B.3.4 Discovery — no change
+### B.3.4 Keep runner signatures — A1, with B.2.3
 
-`GET /discover-orchestrators` serves runners in the order of the sources in the signer's `Orchestrators` list, and applies its app and GPU filters. Pointing that list at an attested discovery view filters, and orders, what every client of the signer sees.
+`GET /discover-orchestrators` (`signer/service.go:164`) serves runners in the order of the sources in the signer's `Orchestrators` list, and filters them by `orchestrator`, `app` and `gpu` (#125). Pointing that list at an attested discovery view filters, and orders, what every client of the signer sees.
+
+The signer decodes each source's runners into a fixed struct, `discoveredRunner` (`signer/service.go:236`), and serves what it decoded. Fields the struct does not name, such as a runner record's `signature`, are dropped. U-4 therefore includes a signer change: keep each runner record's signature and signed fields, either in the struct or by re-serving the record's raw JSON, as the discovery service does (`discovery/server.go:179`).
 
 ## B.4 livepeer-node: discovery service
 
-No change. Signed runner records pass through, because discovery keeps complete runner records. The new `--dump` flag (#37) prints the merged inventory once and exits, which gives the agent a simple way to read a discovery service.
+No change. Signed runner records pass through, because the discovery service keeps each runner record's raw JSON (`discovery/server.go:179`). The `--dump` flag (#37, `discovery/app.go:39`) prints the merged inventory once and exits, which gives the agent a simple way to read a discovery service.
 
 ## B.5 Clearinghouse Batteries
 
@@ -159,36 +163,38 @@ No change. Signed runner records pass through, because discovery keeps complete 
 - `signing_authorizations` and `settlements` do store it, as `pm_session_id`.
 - `GET /v1/usage` (the usage query in `internal/store/manage.go`) therefore cannot return it.
 
-**Change.** Store each event's `pm_session_id` in a new `usage_events` column, and return it on usage rows. Any client can then reconcile its usage with on-chain settlements session by session, and Builder Core can attach the rand hash to its attempts.
+**Change.** Store each event's `pm_session_id` in a new `usage_events` column, and return it on usage rows. Any client can then reconcile its usage with on-chain settlements session by session. Builder Core already reads the rand hash from the signer's state (B.6.3), so it needs this change only for the client tag.
 
 Return a **client tag** with it: the first 16 bytes of HMAC-SHA256 over the rand hash, keyed by a secret Batteries holds for each API key. Give the gateway's agent only the first 8 bytes of each tag's SHA-256 hash, never the tag. Together they let an application prove which sessions it paid for without revealing itself to anyone else ([proposal §6.1](README.md#61-three-sided-reports)).
 
 ### B.5.2 The agent reads the signer's event log — A0
 
-Batteries runs the Kafka broker that the signer publishes to: an embedded `minikafka` (`internal/kafka/listener.go`, `OpenBroker`). The gateway's agent reads the same topic with its own offsets, as Batteries itself does.
+Batteries runs the Kafka broker that the signer publishes to: an embedded `minikafka` (`OpenBroker`, `internal/kafka/listener.go:38`). The gateway's agent reads the same topic with its own offsets, as Batteries itself does.
 
-This needs a Kafka credential for the agent. If Batteries cannot yet issue a read-only one, that is a small addition.
+The agent needs a Kafka credential of its own, and Batteries can already issue a read-only one. A credential with `allow = ["read"]` (`creds.example.toml:21`, parsed in `internal/serviceauth/registry.go:129`) can read the topic but not write to it.
 
 ### B.5.3 Chain indexer — A0
 
-Batteries' TicketBroker listener (`internal/chain/listener.go`) and its settlement store handle reorganizations and match redemptions to rand hashes. The aggregators' chain indexer should reuse it, either extracted as a package or documented for reuse.
+Batteries' TicketBroker listener (`internal/chain/listener.go`) and its settlement store handle reorganizations and match redemptions to rand hashes. The listener hashes each redemption's revealed `recipientRand` into the `pm_session_id` the signer logged (line 672). The aggregators' chain indexer should reuse it, either extracted as a package or documented for reuse.
+
+One change for the indexer: the listener treats a block as settled once it is a configured number of `Confirmations` deep (line 444). The indexer follows Arbitrum's `finalized` block instead, so an anchor never has to be withdrawn after a reorganization.
 
 ## B.6 Livepeer Builder Core
 
-The pilot assumes Builder Core's milestones M1 to M5 are complete, including the events feed ([Appendix C](appendix-c-decisions-and-open-questions.md), D26). By Builder Core's own plan, M4 runs from 23 November to 18 December 2026 and M5 from 21 to 31 December, so the agent's application mode starts after them ([implementation plan §12.2](implementation-plan.md#122-phases-and-gates)).
+The agent's application and prober modes need Builder Core v0.4.0 or later, which ships the events feed ([Appendix C](appendix-c-decisions-and-open-questions.md), D25). Gateway mode, the chain indexer and the aggregator need nothing from Builder Core. The order of the work is in [implementation plan §12.2](implementation-plan.md#122-steps-and-exit-tests).
 
-### B.6.1 Events feed — ISS-46, in M4
+### B.6.1 Events feed — shipped in v0.4.0
 
-The events feed moved from M3 to M4 on 2 November 2026, as ISS-46. Its guide (`docs/design-docs/m4-guides/iss-46-events-feed.md`) proposes one append-only table, with sequence order equal to commit order. The agent reads `GET /v1/events`:
-- `job.finished` events carry the job's attempts as a snapshot: `runner_url`, `orchestrator_url`, `outcome`, `payment_sent`, `status_code`, timestamps and call timings.
-- `cost.observed` and `cost.corrected` events carry the cost class of each attempt.
+The events feed (ISS-46) shipped in v0.4.0, and its contract is `docs/contracts/events.md`. The agent reads `GET /v1/events?after=<cursor>&limit=<n>&epoch=<epoch>` (`http/work.py:183`):
+- `job.finished` events carry the job's attempts as a snapshot: `runner_url`, `orchestrator_url`, `outcome`, `payment_sent`, `status_code`, `sessions`, timestamps and call timings.
+- `cost.observed` and `cost.corrected` events carry the cost class of each attempt: `delivered`, `failed_after_payment`, `uncertain` or `pending`.
 
-Three of the guide's rules shape the agent:
-- **Credential.** Under the guide's recommended answer to its Q2, an ordinary actor reads only its own events, and an auditor or admin reads the whole application's. The agent uses an auditor's credential.
+Three of the contract's rules shape the agent:
+- **Credential.** An actor reads its own events. An auditor, a tenant admin or a clearinghouse admin reads every actor's events in its own tenant, and no credential reads two tenants. The agent uses an auditor key, which can read and do nothing else, issued with `events.read`, `jobs.read` and `costs.read`. Each tenant's agent therefore needs that tenant's own auditor key.
 - **Snapshots.** A payload replaces the job's state; it is never added to a total. The agent drops events it has already applied by their ID.
-- **Resync.** After event retention or a restore, the feed answers 410. The agent then rebuilds its state from the paged `GET /v1/jobs` and continues from `resume_after`.
+- **Resync.** When the feed can no longer promise the next event, it answers 410 with `cursor_expired`, carrying `resume_after`, `epoch` and `floor`. The agent then forgets the event IDs it holds, rebuilds its state from the paged `GET /v1/jobs` and the costs, and continues from `resume_after`.
 
-The app ID is parsed from `runner_url`, which livepeer-node builds as `/apps/{app_id}/…`, so it needs no change.
+The agent maps each attempt's `runner_url` to an app ID through the orchestrator's inventory, never by parsing the path, because proxied single-shot apps use `/run/{app_id}` or a template form rather than `/apps/{app_id}/…` (B.2.3). Builder Core needs no change for it.
 
 ### B.6.2 First-byte time on streams — A0, standalone
 
@@ -196,16 +202,17 @@ Since #89, each attempt records `timings`: `challenge_ms` for the unpaid request
 
 What is still missing is the time to the first byte of a stream's body, which for a language model is the time to its first token. Streams already detect their first byte (Builder Core's decision D31). Add `first_byte_at` to attempts, for `firstByteMs`.
 
-### B.6.3 Rand hash on attempt sessions — A1
+### B.6.3 Rand hash on attempt sessions — A0; client tag in A1
 
-Once Batteries returns `pm_session_id` and the client tag on usage rows (B.5.1):
-1. Copy both into `lpb_usage_rows`.
-2. Carry it on each matched entry of an attempt's `sessions`, using the matched `payment_session_id`.
-3. Include both in `job.finished` and cost events.
+Builder Core already decodes the signer's state (`adapters/signer_state.py`), from which it reads the payment session's `AuthID` today. The same state holds `PMSessionID`, the rand hash of the challenge being paid.
+1. Record each `PMSessionID` on the matching entry of the attempt's `sessions`, next to its `payment_session_id`. A refresh draws a new rand hash, so an entry can hold several.
+2. Include them in `job.finished` and cost events.
+
+Once Batteries returns the client tag on usage rows (B.5.1), copy it into `lpb_usage_rows` and carry it on the matching session entries too.
 
 ### B.6.4 Selection policy plugin — Phase A in shadow, then B and C
 
-An application assembles its engine with a `SelectionPolicy` (`protocols/__init__.py:94`, wired in `runtime/assembly.py`). The default is `MostCapacityFirst`. The plugin is a separate package that implements `order(candidates, request)`:
+An application assembles its engine with a `SelectionPolicy`, wired in `runtime/assembly.py`. The default is `MostCapacityFirst`. The plugin is a separate package that implements `SelectionPolicy.order(candidates, request)` (`protocols/__init__.py:154`):
 
 | Phase | Behavior |
 |---|---|
@@ -221,12 +228,12 @@ Jobs that fail `no_offering`, and jobs whose every attempt was refused, are alre
 
 ### B.6.6 Signed offers — A1
 
-Builder Core reaches runners through the SDK. It counts the verification failures the SDK reports (B.7) and adds them to the attempt.
+Builder Core reads `/discovery` itself (`adapters/discovery_inventory.py`), not through the SDK, and keeps only the fields it uses. A runner record's `signature` is therefore dropped there too. Its reader must keep each record's signature and signed fields, and verify them or hand them to the SDK's verifier (B.7). Signed challenges reach the signer inside `OrchestratorInfo` (B.2.4), and the signer verifies them (B.3.3). Builder Core counts the verification failures and adds them to the attempt.
 
 ## B.7 livepeer-python-gateway (SDK)
 
-- **Ranking — no change.** `runner_selector` (`selection.py`) builds its candidates in discovery order, and `RunnerSelectionCursor` tries them in that order. An application that uses the SDK directly gets the attested discovery view's order as its ranking.
-- **Verify signed runner records and challenges — A1.** When the records are signed, verify them, and report each failure to the caller instead of silently continuing.
+- **Ranking — no change.** `runner_selector` (`selection.py:142`) builds its candidates in discovery order, and `RunnerSelectionCursor` (`selection.py:30`) tries them in that order. An application that uses the SDK directly gets the attested discovery view's order as its ranking.
+- **Verify signed runner records and challenges — A1.** The SDK keeps each runner's raw JSON (`LiveRunnerInstance.raw`, `live_runner.py:107`), so a record's signature reaches it unchanged. When records and challenges are signed, verify them, and report each failure to the caller instead of silently continuing. Like the signer, the SDK cannot read repositories in the request path. It records the recovering address; checking that address against the binding's operating addresses needs the local map the attested discovery view can serve (B.3.3).
 - **Telemetry for direct SDK users — optional.** An application that uses the SDK without Builder Core can send per-call outcomes to its local agent over HTTP. This is not needed for the pilot, whose applications all use Builder Core.
 
 ## B.8 The telemetry agent
@@ -241,6 +248,8 @@ One Go binary per publisher, configured with one file. [Proposal §2.4](README.m
 | Prober | Its own Builder Core events; its capability checks, canaries and probe runner app results | `probe.result`, `probe.canaryReveal` |
 | Every role | — | `operator.binding` (orchestrators and gateways), `operator.policy`, `operator.affiliation` |
 
+**Record signatures.** Orchestrator and gateway agents sign every record they write, except the binding, with an operating key that their binding lists. The signature travels in the record as `agentSig` ([Appendix A §A.3](appendix-a-record-schemas.md#a3-shared-definitions)), so any host can store the records without being able to forge them. Application and prober agents have no binding to name a key, and may omit it.
+
 **Attested discovery view mode.** The same binary, configured as a view:
 1. It reads inventory from discovery services or orchestrators.
 2. It reads trusted scores and labels, and verifies them.
@@ -250,26 +259,27 @@ One Go binary per publisher, configured with one file. [Proposal §2.4](README.m
 The safety rails in proposal §7.1 are enforced here.
 
 **Build risks**, in order:
-1. **The minimal repository host.** It is sync-only: no accounts, no OAuth and no blobs, built on indigo's repository packages. It must pass a conformance suite against the indigo relay and Tap before any operator depends on it.
-2. **Counter handling.** Turning Prometheus counters into exact window deltas across restarts, and reporting the resets it sees.
-3. **Redaction.** An allowlist per input, so that a new field in an upstream event is dropped until someone adds it deliberately.
+1. **Counter handling.** Turning Prometheus counters into exact window deltas across restarts, and reporting the resets it sees.
+2. **Redaction.** An allowlist per input, so that a new field in an upstream event is dropped until someone adds it deliberately.
+3. **Canonical encoding.** `agentSig` covers the record's DAG-CBOR encoding, so the agent must encode exactly as a verifier re-encodes what the host stored. A conformance test signs a record, publishes it through a PDS, reads it back and verifies it.
+4. **The optional repository host.** Because records carry their own signatures, any host is safe, and the agent can publish through a community PDS from the start. An operator who wants to host its own repository can use the agent's minimal host. It is sync-only: no accounts, no OAuth and no blobs, built on indigo's repository packages. It must pass a conformance suite against the indigo relay and Tap before any operator depends on it. Standard relays probably crawl only HTTPS hostnames on port 443, which the plan's Step 0 tests ([Appendix C](appendix-c-decisions-and-open-questions.md), question 7).
 
 ## B.9 Other new components
 
 | Component | Phase | Notes |
 |---|---|---|
-| Chain indexer | A0 | Participants from BondingManager, both service registries and TicketBroker; redemptions with their revealed rand values. Built on Batteries' listener. |
-| Livepeer-scoped relay | A0 | Crawls only the repository hosts of on-chain participants and of declared applications and probers. Cloud SPE runs the first; a second operator by the end of Phase A. |
-| Mirror | A | Follows every participant repository and keeps full history. Several independent operators. |
+| Chain indexer | A0 | Participants from BondingManager, both service registries and TicketBroker; redemptions with their revealed rand values, from Arbitrum's `finalized` block. Built on Batteries' listener (B.5.3). |
+| Livepeer-scoped relay | A0 | Crawls only the repository hosts of on-chain participants and of declared applications and probers. Cloud SPE runs the first; a second operator runs another before Phase B. |
+| Mirror | A | Follows every participant repository and keeps full history. Several independent operators; the first runs before Phase B. |
 | Cold archiver | B | One export of every repository per round, stored by content hash; optionally the hash anchored on-chain |
-| Aggregator | A0 | Verifies records and bindings, resolves addresses, matches rand hash prefixes and anchors them in redemptions. Reuses NaaP's ingest and rules. |
-| Scorer | A0, in shadow | Publishes `lr-v1` as `score.published`, with a daily recompute check |
+| Aggregator | A0 | Verifies each record's signature and binding, resolves addresses, matches rand hash prefixes and anchors them in redemptions. New repository (`livepeer-telemetry-aggregator`); Postgres first. |
+| Scorer | A0, in shadow | Publishes `lr-v1` as `score.published`, with a daily recompute check. A second operator's scorer runs before Phase B. |
 | Labelers | A0 | Cloud SPE first: capability, TLS and host-abuse labels from its probes. Self-dealing labels follow in Phase B. |
 | Prober | A0 | Cloud SPE's prober is an ordinary Builder Core application. It runs capability checks, and sends canaries in its requests. Where an orchestrator hosts a probe runner app, the prober also runs TLS and DNS checks from it. |
 
 ## B.10 Signed structures
 
-Both structures are signed by an operating address that the orchestrator's binding lists ([Appendix A §A.5](appendix-a-record-schemas.md#a5-networklivepeeroperatorbinding)).
+An orchestrator signs both offer structures below with an operating key that its binding lists ([Appendix A §A.4](appendix-a-record-schemas.md#a4-networklivepeeroperatorbinding)): a dedicated key with no funds, never the registered key or a wallet that redeems tickets. Two other signatures cover the rest of the design. The binding carries the registered address's EIP-712 signature (§A.4), and every record a bound party publishes carries `agentSig` by an operating key ([Appendix A §A.3](appendix-a-record-schemas.md#a3-shared-definitions)).
 
 ```
 EIP712Domain { name: "LivepeerOrchestratorOffer", version: "1", chainId: 42161 }
@@ -277,7 +287,7 @@ EIP712Domain { name: "LivepeerOrchestratorOffer", version: "1", chainId: 42161 }
 RunnerRecord {                    // one per runner record, that is, per app registration, in a /discovery response
   address  orchestrator           // the registered address
   string   serviceUrl             // the entry's address field
-  string   runnerUrl              // carries the app ID: /apps/{app_id}/…
+  string   runnerUrl              // the record's url, which holds the app ID in its path or hostname
   string   app
   string   version
   string   mode
@@ -303,16 +313,16 @@ Hashes cover nested objects so the structures stay fixed as discovery adds field
 
 ## B.11 Proposing the upstream changes
 
-livepeer-node's maintainers added the operational metrics this design builds on in October 2026. We suggest:
+livepeer-node's maintainers shipped the operational metrics this design builds on in v1.0.7 (12 November 2026). We suggest:
 
 1. **Open an issue first.** Describe the operator's benefit from each change, before the proposal's.
 2. **Propose in order of size.** Each change below is useful on its own.
    1. Signer event fields: face value and win probability (B.3.2).
    2. The rand hash and client tag on Batteries usage rows (B.5.1).
    3. The session outbox (B.2.2).
-   4. Signed runner records (B.2.3).
+   4. Signed runner records, and the signer change that keeps their signatures (B.2.3, B.3.4).
    5. Signed challenges, and their verification by the signer and the SDK (B.2.4, B.3.3, B.7).
    6. Stable runner and app identity (B.2.5).
-3. **Follow the conventions of the metrics change:** fixed fields, nothing taken from requests, and loopback-only access.
+3. **Follow the conventions of the metrics change:** fixed fields, no free text from requests, and loopback-only access.
 
 Phase A0 proceeds without any of them.
