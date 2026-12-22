@@ -2,29 +2,9 @@
 
 *Companion to [Operator-Owned Telemetry for the Livepeer Network](README.md). These drafts are for review. None is published, and every name may change before the governing LIP adopts them.*
 
-*Revised 2026-11-03 for livepeer-node, Clearinghouse Batteries and Livepeer Builder Core, and updated 2026-11-04 for livepeer-node's app registrations. The go-livepeer version remains in git history.*
+*Status: proposal for discussion. Last updated 22 December 2026.*
 
-## A.1 What changed in this revision
-
-| Previous draft | This draft | Why |
-|---|---|---|
-| `operator.binding` with DID, address and signature | Adds the repository key hash, the role, a nonce and a validity of at most a year | Under `did:plc`, the Ethereum binding is the root of trust ([§A.5](#a5-networklivepeeroperatorbinding)) |
-| `operator.delegation` | Removed | Applications publish under their own identity. A gateway never has to name the applications it serves. |
-| `orch.fleet` | `orch.inventory` | Runners and their prices come from livepeer-node's `/discovery` |
-| `orch.quote` | Removed | Prices are part of the inventory. Offers made to one client are signed and referenced by hash. |
-| — | `orch.offering` | Labels need a record to attach to when they concern an orchestrator and a work key together |
-| `gateway.observation` | `client.observation` | The client is a Builder Core application, not a go-livepeer gateway |
-| `signer.ledgerDigest` | `gateway.ledgerDigest` | A gateway is a remote signer together with the address that holds its deposit |
-| — | `client.demand`, `operator.policy`, `operator.affiliation` | Unmet demand, commercial confidentiality (R8), and declared relationships |
-| One record per counterparty, work and window | One record per publisher per window, with an array of rows | The repository ceiling |
-| `jobFamily` with four families | Removed. The work key is the runner app, model and version | The new stack has one job family, the Live Runner |
-| Full rand hashes, at most 1,000 | 8-byte prefixes, at most 2,000 per row, with a Bloom filter for the rest | Size, and the decision recorded in [Appendix C](appendix-c-decisions-and-open-questions.md) |
-| Live video-to-video measures and NaaP's excused errors | Removed | Out of scope ([proposal §12](README.md#12-what-this-proposal-does-not-do)) |
-| Rows and inventory keyed by `runnerId` | Keyed by `appId`, the app registration ID; the inventory groups apps that share a runner with `runnerGroup` | Since livepeer/node `833dc2e` (#44), one runner can register several apps. Each app has its own ID, which appears in its URL; discovery no longer publishes runner IDs |
-| Client latency as time to first byte only | `headerMs` from Builder Core's call timings, with `firstByteMs` for streams | Builder Core records time to the runner's response headers, excluding signing, which matches the orchestrator's own header latency |
-| Signer-reported runner ID on ledger digest rows | Removed | The signer never sees which app registration it pays for; the orchestrator's payer rows carry it, joined by rand hash |
-
-## A.2 Conventions
+## A.1 Conventions
 
 ### Data types
 
@@ -47,16 +27,16 @@
    - A record is final 24 hours after its window ends, or once its delay has passed in `delayed` mode. A later change is an amendment: allowed, visible to every reader, and counted as such by scorers.
    - A record must stay under 1 MB. One that would exceed 800 KB is split into pages, with keys ending `.p2`, `.p3` and so on.
 9. **Events are placed by the time they were recorded.** A call or attempt belongs to the window in which it completed, a ticket to the window in which it was signed, and a session to the window in which it ended. A long session therefore appears in several of a gateway's windows but in only one of the orchestrator's. Aggregators match rand hashes across a session's whole span, not window by window.
-10. **Every summary carries a policy stamp**: the publication mode it was produced under and when it was published ([§A.6](#a6-networklivepeeroperatorpolicy)).
+10. **Every summary carries a policy stamp**: the publication mode it was produced under and when it was published ([§A.5](#a5-networklivepeeroperatorpolicy)).
 11. **Every summary carries a commitment** to the redacted raw events it was computed from. The events stay with the publisher.
 
 ### Payment references
 
 12. **Rows that describe paid sessions carry rand hash prefixes.**
-    - The recipient rand hash is the 32-byte value in the ticket parameters of each payment challenge. livepeer-node draws a new one for every challenge, so it identifies one payment session.
+    - The recipient rand hash is the 32-byte value in the ticket parameters of each payment challenge. livepeer-node draws a new one for every challenge and every refresh. A payment session, which livepeer-node keys by manifest, can therefore use several, and each party records every one it saw.
     - A prefix is its first 8 bytes. A row lists its prefixes in ascending order, concatenated into one `bytes` field, up to 2,000 of them.
-    - A row with more sessions lists the lowest 2,000 and puts every prefix into a Bloom filter. Choosing the lowest keeps the list deterministic. It is not a guaranteed random sample, because orchestrators choose the secrets behind the hashes.
-    - From A1, rows also carry a client tag, or its hash, for each listed session ([proposal §6.1](README.md#61-three-sided-reports)). Applications and probers publish the 16-byte tags; gateways publish the first 8 bytes of each tag's SHA-256 hash. An application can therefore claim only sessions it paid for.
+    - A row with more rand hashes lists the lowest 2,000 and puts every prefix into a Bloom filter. Choosing the lowest keeps the list deterministic. It is not a guaranteed random sample, because orchestrators choose the secrets behind the hashes.
+    - From A1, rows also carry a client tag, or its hash, for each listed rand hash ([proposal §6.1](README.md#61-three-sided-reports)). Applications and probers publish the 16-byte tags; gateways publish the first 8 bytes of each tag's SHA-256 hash. An application can therefore claim only sessions it paid for.
     - Collisions are negligible. At a hundred million sessions a year, the chance of any two 8-byte prefixes colliding is about 0.03%, and matching is already narrowed to one gateway, one orchestrator and adjacent windows.
 
 ### Histograms
@@ -76,29 +56,33 @@
     - Constraints such as maximum lengths are fixed for the life of a name too, so the limits below are set with headroom.
     - Closed `enum` lists are avoided for the same reason. Open `knownValues` lists can grow.
 
+### Signatures
+
+15. **Records from a party with a binding carry their publisher's signature.** Every record an orchestrator or a gateway publishes, except the binding itself, has an `agentSig` made with an operating key that its binding lists ([§A.3](#a3-shared-definitions), [§A.4](#a4-networklivepeeroperatorbinding)). The signature, not the repository that stores the record, makes it the participant's, so a record means the same on any host. Applications, probers and scorers publish no binding, and their records may omit it.
+
 The Lexicon JSON below is abbreviated where fields repeat a shared definition. Descriptions carry the intended semantics.
 
-## A.3 Record types at a glance
+## A.2 Record types at a glance
 
 | NSID | Publisher | Record key | Purpose | Phase |
 |---|---|---|---|---|
 | `network.livepeer.defs` | — | — | Shared definitions | — |
-| `network.livepeer.operator.binding` | Orchestrator, gateway | The registered address | Proves that a DID and an on-chain address belong to one participant | A0 |
+| `network.livepeer.operator.binding` | Orchestrator, gateway | The registered address | Proves that a DID and an on-chain address belong to one participant, and lists the operating keys that sign its records | A0 |
 | `network.livepeer.operator.policy` | Every publisher | `self` | Publication mode, windows and retention | A0 |
 | `network.livepeer.operator.affiliation` | Any participant | TID | Declares a relationship with another participant | A0 |
 | `network.livepeer.orch.inventory` | Orchestrator | TID | Endpoints and the apps their runners registered, hourly and on change | A0 |
 | `network.livepeer.orch.offering` | Orchestrator | Hash of the work key | One record per work key offered. Approval and capability labels attach to it. | A0 |
 | `network.livepeer.orch.serviceReport` | Orchestrator | Window | Quality and metered payments per app registration, and payments per payer | Runner rows A0; payer rows A1 |
 | `network.livepeer.gateway.ledgerDigest` | Gateway | Window or round | Payments signed, per orchestrator and work key | A0; some fields A1 |
-| `network.livepeer.client.observation` | Application | Window | The application's experience, per orchestrator, app registration and gateway | A0; rand hash prefixes A1 |
+| `network.livepeer.client.observation` | Application | Window | The application's experience, per orchestrator, app registration and gateway | A0; client tags A1 |
 | `network.livepeer.client.demand` | Application | Window | Jobs that no runner could take | A0 |
 | `network.livepeer.probe.result` | Prober | Window | Test results, with capability and integrity checks | A0 |
 | `network.livepeer.probe.canaryReveal` | Prober | TID | Opens a canary commitment after the canary has been used | A0 |
 | `network.livepeer.score.published` | Scorer | Formula, window and shard | A score with its formula and inputs, so anyone can recompute it | A0, in shadow |
 
-"A1" marks fields that need an upstream change, listed in [Appendix B](appendix-b-change-list.md). Judgments such as approval or suspected self-dealing are published as standard AT Protocol labels, not as records ([§A.16](#a16-labels)).
+"A1" marks fields that need an upstream change, listed in [Appendix B](appendix-b-change-list.md). Judgments such as approval or suspected self-dealing are published as standard AT Protocol labels, not as records ([§A.15](#a15-labels)).
 
-## A.4 Shared definitions
+## A.3 Shared definitions
 
 ```json
 {
@@ -110,6 +94,11 @@ The Lexicon JSON below is abbreviated where fields repeat a shared definition. D
       "minLength": 42,
       "maxLength": 42,
       "description": "Lowercase hex Ethereum address with 0x prefix."
+    },
+    "agentSig": {
+      "type": "string",
+      "maxLength": 132,
+      "description": "EIP-191 (personal_sign) signature, as 0x-prefixed hex, by an operating address that the publisher's binding lists, over the SHA-256 digest of the record's DAG-CBOR encoding without agentSig. Required on every record from a party with a binding, except the binding itself. Optional for parties without one."
     },
     "weiAmount": {
       "type": "string",
@@ -196,10 +185,10 @@ The Lexicon JSON below is abbreviated where fields repeat a shared definition. D
       "required": ["sessions", "randHashPrefixes"],
       "description": "Links a row to payment sessions the other parties also hold. Reveals nothing that predicts or claims a win.",
       "properties": {
-        "sessions": { "type": "integer", "minimum": 0, "description": "Distinct rand hashes in the row." },
-        "randHashPrefixes": { "type": "bytes", "maxLength": 16000, "description": "The first 8 bytes of each session's recipient rand hash, ascending and concatenated. At most 2,000; when there are more, the lowest 2,000." },
-        "clientTags": { "type": "bytes", "maxLength": 32000, "description": "A1, application and probe rows: the 16-byte client tag of each listed session, in the same order as randHashPrefixes." },
-        "clientTagHashes": { "type": "bytes", "maxLength": 16000, "description": "A1, gateway rows: the first 8 bytes of SHA-256 of each listed session's client tag, in the same order as randHashPrefixes." },
+        "sessions": { "type": "integer", "minimum": 0, "description": "Distinct rand hashes in the row. One payment session can contribute several, one per challenge or refresh." },
+        "randHashPrefixes": { "type": "bytes", "maxLength": 16000, "description": "The first 8 bytes of each distinct recipient rand hash in the row, ascending and concatenated. At most 2,000; when there are more, the lowest 2,000." },
+        "clientTags": { "type": "bytes", "maxLength": 32000, "description": "A1, application and probe rows: the 16-byte client tag of each listed rand hash, in the same order as randHashPrefixes." },
+        "clientTagHashes": { "type": "bytes", "maxLength": 16000, "description": "A1, gateway rows: the first 8 bytes of SHA-256 of each listed rand hash's client tag, in the same order as randHashPrefixes." },
         "overflow": { "type": "ref", "ref": "#bloom", "description": "Present when sessions exceeds 2,000. Contains every prefix in the row." }
       }
     },
@@ -215,9 +204,14 @@ The Lexicon JSON below is abbreviated where fields repeat a shared definition. D
 }
 ```
 
-## A.5 `network.livepeer.operator.binding`
+**Record signatures.** Every record that an orchestrator or a gateway publishes carries `agentSig`, except the binding itself, which the registered address signs.
+- **Computing it.** The agent encodes the record, `$type` included, as DAG-CBOR without the `agentSig` field, and takes the SHA-256 digest of the encoding. It signs that digest with EIP-191 (`personal_sign`), using an operating key that its binding lists. An operating key is a dedicated Ethereum key that holds no funds.
+- **Checking it.** A reader recovers the signing address from `agentSig` and requires it to be one of the binding's `operatingAddresses` ([§A.4](#a4-networklivepeeroperatorbinding)).
+- **Parties without a binding.** Applications, probers and scorers may omit `agentSig`. Their records rest on their repository's commit signature, which the host makes, so on a community PDS they are only as trustworthy as that host. They count only as far as other parties' records corroborate them.
 
-A binding proves that a repository belongs to an on-chain participant. Orchestrators and gateways publish one. Applications, probers, scorers and labelers have no on-chain role and publish none. An application that runs its own gateway publishes the gateway's binding in its own repository, with role `gateway`.
+## A.4 `network.livepeer.operator.binding`
+
+A binding proves that a repository belongs to an on-chain participant, and lists the operating keys that sign the participant's records. Orchestrators and gateways publish one. Applications, probers, scorers and labelers have no on-chain role and publish none. An application that runs its own gateway publishes the gateway's binding in its own repository, with role `gateway`.
 
 ```json
 {
@@ -230,16 +224,16 @@ A binding proves that a repository belongs to an on-chain participant. Orchestra
       "description": "Binds this repository to an on-chain address. The record key is the lowercase registered address, so a repository can hold one binding per address.",
       "record": {
         "type": "object",
-        "required": ["did", "repoKeyHash", "registeredAddress", "role", "validFrom", "validUntil", "nonce", "sig"],
+        "required": ["did", "registeredAddress", "operatingAddresses", "role", "validFrom", "validUntil", "nonce", "sig"],
         "properties": {
-          "did": { "type": "string", "format": "did" },
-          "repoKeyHash": { "type": "string", "minLength": 66, "maxLength": 66, "description": "keccak256 of the repository's multibase-encoded signing key, as 0x-prefixed hex. The Ethereum key, not the DID document, decides which repository key is trusted." },
+          "did": { "type": "string", "format": "did", "description": "The repository this binding covers. A record counts only if it is stored in this DID's repository." },
           "registeredAddress": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "Orchestrator: the bonded, registered address, which is also its ticket recipient. Gateway: its TicketBroker sender address." },
           "operatingAddresses": {
             "type": "array",
+            "minLength": 1,
             "maxLength": 32,
             "items": { "type": "ref", "ref": "network.livepeer.defs#ethAddress" },
-            "description": "Addresses that act for the registered address, such as the livepeer-node keystore account that redeems tickets and signs runner records and payment challenges."
+            "description": "Addresses that act for the registered address. Examples are a dedicated key with no funds that the telemetry agent signs records with, and the key livepeer-node signs runner records and payment challenges with. Every record's agentSig must recover to one of them."
           },
           "role": { "type": "string", "knownValues": ["orchestrator", "gateway"] },
           "validFrom": { "type": "string", "format": "datetime" },
@@ -260,7 +254,6 @@ EIP712Domain { name: "LivepeerTelemetryBinding", version: "1", chainId: 42161 }
 
 Binding {
   string    did
-  bytes32   repoKeyHash
   address   registeredAddress
   address[] operatingAddresses
   string    role
@@ -270,19 +263,35 @@ Binding {
 }
 ```
 
-**Verification.** AT Protocol signs commits, not records, so verification starts from the commit in which a reader received the record. An aggregator accepts a record only if all of these hold:
-1. The commit verifies with repository key *K*, taken from the DID document.
-2. A binding that was valid when the commit was made names this DID, and its `repoKeyHash` equals keccak256(*K*). A commit's time is when an independent relay or mirror first saw it, or its revision if none did.
-3. The binding's signature recovers to `registeredAddress`, and no binding for that address with a higher nonce exists in any repository.
-4. The address was a participant in the round of the record's window:
+**Verification.** A record's own signature makes it a participant's. The commit it arrived in shows only which host stored it, because AT Protocol signs commits with the hosting server's key. An aggregator accepts a record from a party with a binding only if all of these hold:
+1. The record is stored in the repository of the DID that the binding names.
+2. Its `agentSig` recovers to an address in the binding's `operatingAddresses` ([§A.3](#a3-shared-definitions)).
+3. The binding was valid at the record's time. A record's time is when an independent relay or mirror first saw it, or its commit's revision if none did.
+4. The binding's `sig` is valid for `registeredAddress`:
+   - for an ordinary account, the signature recovers to that address;
+   - for a contract account, such as a Safe, the account's ERC-1271 `isValidSignature` accepts it. The aggregator checks this when it first sees the binding, and records the block number with the result.
+
+   No binding for that address with a higher nonce exists in any repository.
+5. The address was a participant in the round of the record's window:
    - an orchestrator active in BondingManager, with a service URI in either service registry;
    - a gateway with a deposit and reserve in TicketBroker.
 
-**Who signs.** On livepeer-node, the orchestrator's registered key can stay offline and sign once a year, with a hardware wallet if the operator prefers. A gateway's sender key is always online, because the signer uses it for every ticket.
+**Hosting.** Each record carries its publisher's signature, so any host can store it: the telemetry agent, a community PDS, or the participant's own PDS. A host can withhold or delete records, but cannot forge them, and missing windows and the mirrors reveal withholding. Moving to another host keeps the `did:plc` and the operating keys, so the binding does not change. A new binding is needed only to change operating keys, or when the old one expires.
 
-**Why the Ethereum key is not the repository key.** AT Protocol accepts secp256k1 repository keys, the curve Ethereum uses, so a gateway could in principle sign commits with its sender key. We keep the two separate. AT Protocol signs SHA-256 digests, while Ethereum wallets sign Keccak-256 digests and typed messages, so a hardware wallet could not sign commits. An orchestrator's registered key would also have to stay online.
+**Who signs.**
+- **The registered key signs only the binding,** about once a year.
+  - livepeer-node's main branch (#149, not yet released) requires an orchestrator's registered wallet to stay off the working machine, and recommends a hardware wallet or a Safe multisig.
+  - A Safe signs through ERC-1271. A later change of the Safe's owners does not invalidate a binding it already signed; the new owners publish a binding with a higher nonce.
+- **Operating keys sign everything else.** Each is a dedicated key with no funds.
+  - The telemetry agent signs records with one, and livepeer-node signs runner records and payment challenges with one.
+  - A node may hold no wallet at all when a remote redeemer submits its tickets. Offers are therefore never signed by the registered key or by a funded wallet.
+- **A gateway's sender key stays with its signer,** which uses it for every ticket. It signs the gateway's binding as its registered address, and the gateway's agent signs records with an operating key of its own.
 
-## A.6 `network.livepeer.operator.policy`
+**Why each record carries a signature.** AT Protocol signs commits with the key of the server that hosts the repository. If the binding trusted that key, a community PDS's operator could publish records that verify as the participant's. A signature on each record, made with an operating key that the binding lists, takes the host out of the chain of trust.
+
+The registered key cannot take that role itself. It stays off the working machine, in a hardware wallet or a Safe, while records are signed every few minutes. Nor can it serve as the repository key: AT Protocol signs SHA-256 digests, while hardware wallets sign Keccak-256 digests and typed messages, and a Safe signs only through its contract. The registered key therefore signs only the yearly binding, and operating keys sign everything else.
+
+## A.5 `network.livepeer.operator.policy`
 
 Every publisher declares how it publishes, so that readers know whether a record is exact, delayed or coarsened ([proposal §10](README.md#10-privacy-and-commercial-confidentiality)).
 
@@ -303,7 +312,8 @@ Every publisher declares how it publishes, so that readers know whether a record
           "coarseBuckets": { "type": "string", "knownValues": ["log-1-2-5-v1"], "description": "How coarse mode rounds volume fields. log-1-2-5-v1 rounds down to 1, 2, 5, 10, 20, 50 and so on; zero stays zero." },
           "rawRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650 },
           "auditEndpoint": { "type": "string", "format": "uri", "description": "Where an authenticated auditor can request raw batches, if the publisher serves them." },
-          "updatedAt": { "type": "string", "format": "datetime" }
+          "updatedAt": { "type": "string", "format": "datetime" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -324,7 +334,7 @@ Every publisher declares how it publishes, so that readers know whether a record
 
 In `coarse` mode the agent rounds every volume field in a row: sessions, attempts, calls, tickets, bytes and amounts. Histograms are built from the sampled sessions only. Rand hash prefixes are never coarsened, because matching depends on them. A publisher that does not want its session count exposed should choose `delayed` or per-round windows, or publish nothing.
 
-## A.7 `network.livepeer.operator.affiliation`
+## A.6 `network.livepeer.operator.affiliation`
 
 ```json
 {
@@ -347,7 +357,8 @@ In `coarse` mode the agent rounds every volume field in a row: sessions, attempt
             "description": "same-operator: one organization runs both. operates-for: this publisher runs infrastructure on the other's behalf. funds: this publisher funds the other's deposit, reserve or grants."
           },
           "since": { "type": "string", "format": "datetime" },
-          "until": { "type": "string", "format": "datetime" }
+          "until": { "type": "string", "format": "datetime" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     }
@@ -357,9 +368,9 @@ In `coarse` mode the agent rounds every volume field in a row: sessions, attempt
 
 An application that runs its own gateway does not need an affiliation record for it: both publish from the same repository, so the relationship is already visible.
 
-## A.8 `network.livepeer.orch.inventory`
+## A.7 `network.livepeer.orch.inventory`
 
-The agent builds the inventory from the orchestrator's own `/discovery` response. It writes a new record every hour and whenever the inventory changes. That is about 9,000 records a year.
+The agent builds the inventory from the orchestrator's own `/discovery` response. It writes a new record every hour and whenever the inventory changes. That is about 9,000 records a year. Each discovery entry names the orchestrator's address in its `orchestrator` field (livepeer-node #123), and the agent checks that it is the binding's registered address.
 
 ```json
 {
@@ -375,7 +386,8 @@ The agent builds the inventory from the orchestrator's own `/discovery` response
         "required": ["endpoints", "observedAt"],
         "properties": {
           "endpoints": { "type": "array", "maxLength": 64, "items": { "type": "ref", "ref": "#endpoint" } },
-          "observedAt": { "type": "string", "format": "datetime" }
+          "observedAt": { "type": "string", "format": "datetime" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -384,17 +396,17 @@ The agent builds the inventory from the orchestrator's own `/discovery` response
       "required": ["serviceUrl", "apps"],
       "properties": {
         "serviceUrl": { "type": "string", "format": "uri", "description": "The orchestrator's HTTP(S) base URL: the address field of its /discovery entry. May be an IP address with a port other than 443." },
-        "operatingAddress": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The node account this endpoint signs with. Must be listed in the binding." },
+        "operatingAddress": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The operating key this endpoint's livepeer-node signs runner records and payment challenges with: a dedicated key with no funds. Must be listed in the binding." },
         "geoCell": { "type": "string", "maxLength": 16, "description": "Declared coarse location. Self-declared, and compared with measured latency." },
         "behindLoadBalancer": { "type": "boolean" },
-        "apps": { "type": "array", "maxLength": 512, "items": { "type": "ref", "ref": "#app" }, "description": "One entry per ready app registration, matching one runner record in discovery. livepeer-node accepts at most 512 apps per node." }
+        "apps": { "type": "array", "maxLength": 1024, "items": { "type": "ref", "ref": "#app" }, "description": "One entry per ready app registration, matching one runner record in discovery. livepeer-node accepts at most 1,024 apps per runner and per node." }
       }
     },
     "app": {
       "type": "object",
       "required": ["appId", "work", "mode", "capacity"],
       "properties": {
-        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID, as it appears in the app's URL (/apps/{appId}/…). livepeer-node generates it unless the runner supplies one, and the runner must keep it to keep the same ID, so it can change when a runner restarts." },
+        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID. It appears in the app's runner URL: in the path (/apps/{appId}/… or /run/{appId}) or, for proxy apps with a URL template, in a hostname label or the final path segment. Consumers map a runner URL to its app ID through this record or discovery, never by parsing the path. livepeer-node generates the ID unless the runner supplies one, and the runner must keep it to keep the same ID, so it can change when a runner restarts." },
         "runnerGroup": { "type": "integer", "minimum": 0, "description": "Apps in this record with the same value were registered by the same runner and share its hardware, so their GPU is one device and their capacities compete. Taken from the runner_id label in the orchestrator's own metrics. Meaningful only within one record; the runner ID itself is not published." },
         "work": { "type": "ref", "ref": "network.livepeer.defs#workKey" },
         "mode": { "type": "string", "knownValues": ["single-shot", "persistent"] },
@@ -442,7 +454,7 @@ Discovery's free-form runner `metadata` is left out under the no-free-text rule.
 
 **Apps and runners.** livepeer-node's discovery lists one runner record per app registration, and one runner can register several apps, each with its own route, version, capacity and price. Discovery does not say which apps share a runner. The orchestrator's own agent knows, from the `runner_id` label on its metrics, and records it as `runnerGroup` so that a GPU is not counted once per app. Third parties that read discovery directly see only apps.
 
-## A.9 `network.livepeer.orch.offering`
+## A.8 `network.livepeer.orch.offering`
 
 AT Protocol labels attach to a DID or to a record's URI. Approval and capability labels concern an orchestrator *and* a work key together, so each work key an orchestrator offers gets a record of its own for labels to attach to.
 
@@ -462,7 +474,8 @@ AT Protocol labels attach to a DID or to a record's URI. Approval and capability
           "work": { "type": "ref", "ref": "network.livepeer.defs#workKey" },
           "status": { "type": "string", "knownValues": ["offered", "withdrawn"] },
           "since": { "type": "string", "format": "datetime", "description": "When the status last changed." },
-          "endpoints": { "type": "array", "maxLength": 64, "items": { "type": "string", "format": "uri" }, "description": "Service URLs that offer this work key." }
+          "endpoints": { "type": "array", "maxLength": 64, "items": { "type": "string", "format": "uri" }, "description": "Service URLs that offer this work key." },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     }
@@ -472,11 +485,13 @@ AT Protocol labels attach to a DID or to a record's URI. Approval and capability
 
 The agent changes an offering only when its status or endpoints change. A new runner version is a new work key, and therefore a new offering, so an approval of one version never carries over to the next. A label that omits the record's CID holds until it expires or is withdrawn.
 
-## A.10 `network.livepeer.orch.serviceReport`
+## A.9 `network.livepeer.orch.serviceReport`
 
 One record per orchestrator operator per window. It has two kinds of row:
-- **Runner rows** describe quality and metered payments per endpoint, app registration and work key. They come from the metrics livepeer-node already exports, so they need no change to its code. They do need a livepeer-node release that includes the metrics: v1.0.6, the newest release as of 2026-11-04, predates them.
+- **Runner rows** describe quality and metered payments per endpoint, app registration and work key. They come from the metrics livepeer-node already exports, so they need no change to its code. They need livepeer-node v1.0.7 or later, the first release with these metrics.
 - **Payer rows** describe payments per ticket sender. They come from the session outbox, an upstream change ([Appendix B](appendix-b-change-list.md)), and carry the rand hash prefixes that let the report be matched session by session.
+  - The outbox writes one record per payment session, keyed by manifest, because livepeer-node keys and charges payment sessions by manifest.
+  - Each outbox record lists every rand hash the session used, one per challenge or refresh. A payer row therefore carries the prefixes of all of them.
 
 ```json
 {
@@ -486,7 +501,7 @@ One record per orchestrator operator per window. It has two kinds of row:
     "main": {
       "type": "record",
       "key": "any",
-      "description": "One record per orchestrator operator per window. Record key per §A.2.",
+      "description": "One record per orchestrator operator per window. Record key per §A.1.",
       "record": {
         "type": "object",
         "required": ["window", "policy", "producer", "rows", "raw"],
@@ -497,7 +512,8 @@ One record per orchestrator operator per window. It has two kinds of row:
           "rows": { "type": "array", "maxLength": 2048, "items": { "type": "ref", "ref": "#runnerRow" } },
           "payerRows": { "type": "array", "maxLength": 2048, "items": { "type": "ref", "ref": "#payerRow" }, "description": "A1: from the session outbox." },
           "counterResets": { "type": "integer", "minimum": 0, "description": "Process restarts detected in the window. Runner rows may undercount across a restart." },
-          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" }
+          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -506,7 +522,7 @@ One record per orchestrator operator per window. It has two kinds of row:
       "required": ["endpoint", "appId", "work", "mode", "calls"],
       "properties": {
         "endpoint": { "type": "string", "format": "uri" },
-        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID, from the app_id metrics label. The same ID appears in the app's URL, so client rows match on it." },
+        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID, from the app_id metrics label. Client rows carry the same ID, mapped from the runner URL through the inventory, so the two match on it." },
         "work": { "type": "ref", "ref": "network.livepeer.defs#workKey" },
         "mode": { "type": "string", "knownValues": ["single-shot", "persistent"] },
         "calls": { "type": "ref", "ref": "#callOutcomes" },
@@ -556,6 +572,7 @@ One record per orchestrator operator per window. It has two kinds of row:
       "properties": {
         "clientStop": { "type": "integer", "minimum": 0 },
         "completed": { "type": "integer", "minimum": 0 },
+        "idleTimeout": { "type": "integer", "minimum": 0, "description": "The orchestrator released the session after it had no call in flight for its idle timeout." },
         "released": { "type": "integer", "minimum": 0 },
         "runnerStop": { "type": "integer", "minimum": 0 },
         "reservationFailed": { "type": "integer", "minimum": 0 },
@@ -615,11 +632,11 @@ One record per orchestrator operator per window. It has two kinds of row:
 | `healthChecks`, `healthCheckFailures` | `runner_health_checks_total{outcome}` | A0 |
 | `capacitySeconds`, `availableCapacitySeconds` | `runner_capacity` and `runner_capacity_available`, integrated across scrapes | A0 |
 | `metered` | `payment_tickets_total{kind}`, `payment_credit_eth_total`, `payment_charge_eth_total`, `payment_billed_seconds_total`, `payment_fixed_charges_total` | A0 |
-| `payerRows` | The session outbox: one durable record per payment session | A1 |
+| `payerRows` | The session outbox: one durable record per payment session, keyed by manifest, with every rand hash the session used | A1 |
 
 The agent computes each window's counts as counter increases between scrapes. The last scrape at or before a window's end closes that window and opens the next, so no increment is counted twice or skipped. A counter that falls has been reset by a restart. Increments between the last scrape and the restart are lost, and `counterResets` records that this happened. Histograms are summed across protocols, because rows are not split by protocol. Rows are per app registration. livepeer-node gives each app ID to exactly one runner, so the `runner_id` label never splits a row. An app registered again under a new ID starts a new row.
 
-## A.11 `network.livepeer.gateway.ledgerDigest`
+## A.10 `network.livepeer.gateway.ledgerDigest`
 
 One record per gateway per window. The gateway chooses five-minute or per-round windows in its policy. The digest never names the applications the gateway serves.
 
@@ -631,7 +648,7 @@ One record per gateway per window. The gateway chooses five-minute or per-round 
     "main": {
       "type": "record",
       "key": "any",
-      "description": "Payments this gateway's signer authorized in the window, by orchestrator and work key. Record key per §A.2.",
+      "description": "Payments this gateway's signer authorized in the window, by orchestrator and work key. Record key per §A.1.",
       "record": {
         "type": "object",
         "required": ["window", "policy", "producer", "rows", "raw"],
@@ -642,7 +659,8 @@ One record per gateway per window. The gateway chooses five-minute or per-round 
           "sender": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The sender address that signed. Required when the repository holds bindings for more than one gateway address." },
           "rows": { "type": "array", "maxLength": 2048, "items": { "type": "ref", "ref": "#row" } },
           "clientCount": { "type": "integer", "minimum": 0, "description": "Distinct API keys that paid in the window, always rounded down with log-1-2-5-v1. A count only; clients are never listed." },
-          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" }
+          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -659,7 +677,7 @@ One record per gateway per window. The gateway chooses five-minute or per-round 
         "feeWei": { "type": "ref", "ref": "network.livepeer.defs#weiAmount", "description": "The sum of the fees the signer computed for the work." },
         "expectedValueWei": { "type": "ref", "ref": "network.livepeer.defs#weiAmount", "description": "A1: the sum of face value times win probability over tickets signed." },
         "offerHashes": { "type": "array", "maxLength": 100, "items": { "type": "string", "maxLength": 64 }, "description": "A1: hex SHA-256 of each signed payment challenge received. The offers themselves stay with the gateway." },
-        "offerSignatureFailures": { "type": "integer", "minimum": 0, "description": "A1: challenges whose signature did not verify against the orchestrator's binding." }
+        "offerSignatureFailures": { "type": "integer", "minimum": 0, "description": "A1: challenges whose signature did not recover to an operating address in the orchestrator's binding." }
       }
     }
   }
@@ -680,9 +698,9 @@ One record per gateway per window. The gateway chooses five-minute or per-round 
 
 Rows carry no app registration ID. The signer receives the ticket parameters and the app name, but not the app's URL, so it cannot tell which registration it is paying. The orchestrator's payer rows carry the app ID, and the rand hash links each session to them.
 
-The agent reads the same events Batteries consumes. Matching winning tickets to sessions is left to aggregators, which read redemptions from the chain themselves. Batteries performs the same match for its own operator.
+The agent reads the same events Batteries consumes, from Batteries' broker, as a read-only Kafka user. Matching winning tickets to sessions is left to aggregators, which read redemptions from the chain themselves. Batteries performs the same match for its own operator.
 
-## A.12 `network.livepeer.client.observation`
+## A.11 `network.livepeer.client.observation`
 
 One record per application per window. Publishing is optional for each application. Rows are keyed by orchestrator, app registration, work key and paying gateway.
 
@@ -694,7 +712,7 @@ One record per application per window. Publishing is optional for each applicati
     "main": {
       "type": "record",
       "key": "any",
-      "description": "The application's experience of the runners it used in the window. Record key per §A.2.",
+      "description": "The application's experience of the runners it used in the window. Record key per §A.1.",
       "record": {
         "type": "object",
         "required": ["window", "policy", "producer", "rows", "raw"],
@@ -704,7 +722,8 @@ One record per application per window. Publishing is optional for each applicati
           "producer": { "type": "ref", "ref": "network.livepeer.defs#producer" },
           "vantage": { "type": "ref", "ref": "network.livepeer.defs#vantage" },
           "rows": { "type": "array", "maxLength": 2048, "items": { "type": "ref", "ref": "#row" } },
-          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" }
+          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -713,8 +732,8 @@ One record per application per window. Publishing is optional for each applicati
       "required": ["orchestratorUrl", "work", "attempts"],
       "properties": {
         "orchestratorUrl": { "type": "string", "format": "uri" },
-        "orchestrator": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The recipient named in the payment challenge, when the agent has it. Otherwise aggregators resolve orchestratorUrl." },
-        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID, parsed from the attempt's runner URL: livepeer-node routes every app as /apps/{appId}/…." },
+        "orchestrator": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The orchestrator's address: the recipient named in the payment challenge, or the orchestrator field of its discovery entry (livepeer-node #123), when the agent has either. Otherwise aggregators resolve orchestratorUrl." },
+        "appId": { "type": "string", "maxLength": 64, "description": "The app registration ID of the attempt's runner URL, looked up in the orchestrator's inventory or in discovery. Proxy apps put the ID in /run/{appId}, or in a hostname label or final path segment of a URL template, rather than /apps/{appId}/…, so it is never parsed from the path." },
         "work": { "type": "ref", "ref": "network.livepeer.defs#workKey" },
         "payer": { "type": "ref", "ref": "network.livepeer.defs#ethAddress", "description": "The sender address of the gateway that paid. Absent for unpaid attempts." },
         "mode": { "type": "string", "knownValues": ["single-shot", "persistent"] },
@@ -728,7 +747,7 @@ One record per application per window. Publishing is optional for each applicati
         "durationSec": { "type": "ref", "ref": "network.livepeer.defs#histogram", "description": "Attempt duration. duration-s-v1." },
         "paymentChallenges": { "type": "integer", "minimum": 0 },
         "paymentRefreshes": { "type": "integer", "minimum": 0 },
-        "payments": { "type": "ref", "ref": "network.livepeer.defs#paymentRefs", "description": "A1: needs the rand hash on Batteries usage rows." },
+        "payments": { "type": "ref", "ref": "network.livepeer.defs#paymentRefs", "description": "Rand hash prefixes from A0: Builder Core reads each attempt's rand hash from the signer's state. Client tags from A1, once Batteries includes them on usage rows." },
         "offerSignatureFailures": { "type": "integer", "minimum": 0, "description": "A1: signed runner records or challenges that failed verification." },
         "extensions": { "type": "union", "refs": [], "closed": false, "description": "Measures specific to a runner app, each defined in its own Lexicon." }
       }
@@ -739,7 +758,8 @@ One record per application per window. Publishing is optional for each applicati
       "properties": {
         "succeeded": { "type": "integer", "minimum": 0 },
         "refused": { "type": "integer", "minimum": 0, "description": "The orchestrator refused before the app ran: 503, 404 or 409." },
-        "unreachable": { "type": "integer", "minimum": 0 },
+        "unreachable": { "type": "integer", "minimum": 0, "description": "The connection failed after the request was sent, so the runner may have received it." },
+        "notConnected": { "type": "integer", "minimum": 0, "description": "No connection was made: the name did not resolve, the connection was refused, the TLS handshake failed or the connect timed out. Nothing was sent." },
         "paymentRefused": { "type": "integer", "minimum": 0, "description": "The signer refused to pay this orchestrator, for example for a price above the ceiling." },
         "payment": { "type": "integer", "minimum": 0, "description": "Caller- or signer-side payment refusals that would fail anywhere." },
         "timeout": { "type": "integer", "minimum": 0 },
@@ -763,19 +783,22 @@ One record per application per window. Publishing is optional for each applicati
 }
 ```
 
-**Where the fields come from.** The agent reads Builder Core's events feed (`job.finished`, `cost.observed` and `cost.corrected`). The feed is ISS-46 in Builder Core's M4. An ordinary actor reads only its own events there, so the agent uses an auditor's credential, which reads the whole application's. Payloads are snapshots: the agent replaces a job's state with each event, and drops events it has already applied by their ID, such as `job:{id}:finished`. It sends the feed's epoch with each poll. When the feed answers 410, after event retention or a restore, the agent resyncs as the feed's contract requires: it rebuilds job state from the paged `GET /v1/jobs`, continues from `resume_after`, and rebuilds the windows that changed, which publishes amendments for any that were final.
+**Where the fields come from.** The agent reads Builder Core's events feed (`job.finished`, `cost.observed` and `cost.corrected`), which ships in Builder Core v0.4.0.
+- An actor reads only its own events, so the agent uses an auditor key. That key reads every actor's events in its own tenant, plus the jobs and costs that a resync needs, and can do nothing else.
+- No key reads two tenants' events.
+
+Payloads are snapshots: the agent replaces a job's state with each event, and drops events it has already applied by their ID, such as `job:{id}:finished`. It sends the feed's epoch with each poll. When the feed answers 410, after event retention or a restore, the agent resyncs as the feed's contract requires: it rebuilds job state from the paged `GET /v1/jobs`, continues from `resume_after`, and rebuilds the windows that changed, which publishes amendments for any that were final.
 
 | Fields | Source | Phase |
 |---|---|---|
-| `orchestratorUrl`, `appId`, `work`, `mode`, `attempts`, `failedOver`, `paidFailedOver` | Each job's attempts, their runner URLs and their outcomes. `http4xx` and `http5xx` split Builder Core's `http` outcome by status code. | A0 |
+| `orchestratorUrl`, `appId`, `work`, `mode`, `attempts`, `failedOver`, `paidFailedOver` | Each job's attempts, their runner URLs and their outcomes. `appId` is the runner URL's entry in the orchestrator's inventory or in discovery. `http4xx` and `http5xx` split Builder Core's `http` outcome by status code. | A0 |
 | `headerMs` | Each attempt's `timings.response_ms` (Builder Core #89) | A0 |
 | `paidAttempts`, `feeWei` | Per-attempt cost classes from cost events | A0 |
 | `payer` | The allocation's signer, from the agent's configuration | A0 |
 | `firstByteMs` | A new attempt field in Builder Core | A0, a small Builder Core addition |
-| `payments` | The rand hash and client tag of each matched payment session, once Batteries includes them on usage rows | A1 |
+| `payments.randHashPrefixes` | Each attempt's rand hash, which Builder Core reads from the signer's state | A0, a small Builder Core addition |
+| `payments.clientTags` | The client tag of each matched payment session, once Batteries includes it on usage rows | A1 |
 | `offerSignatureFailures` | Builder Core's verification of signed offers | A1 |
-
-An application that runs its own gateway can take the rand hashes from its own signer events, and so publish `payments` before A1.
 
 **Extensions.** Builder Core does not read request or response bodies, so it cannot measure quality that only the payload shows. An application that does read them, such as inference-gateway, can add an extension. An extension is a Lexicon named for the kind of runner app, such as `network.livepeer.ext.chat`. Its fields must be additive, for example output tokens and generation milliseconds summed per row, from which a consumer computes tokens per second. Consumers ignore extensions they do not recognize.
 
@@ -786,7 +809,7 @@ An application that runs its own gateway can take the rand hashes from its own s
   "$type": "network.livepeer.client.observation",
   "window": { "start": "2026-11-04T14:05:00Z", "end": "2026-11-04T14:10:00Z", "durationSec": 300, "round": 4123 },
   "policy": { "mode": "full", "publishedAt": "2026-11-04T14:11:02Z" },
-  "producer": { "agentVersion": "0.1.0", "source": "livepeer-builder", "sourceVersion": "0.5.0" },
+  "producer": { "agentVersion": "0.1.0", "source": "livepeer-builder", "sourceVersion": "0.4.0" },
   "rows": [
     {
       "orchestratorUrl": "https://orch.example.com:8935",
@@ -809,7 +832,7 @@ An application that runs its own gateway can take the rand hashes from its own s
 }
 ```
 
-## A.13 `network.livepeer.client.demand`
+## A.12 `network.livepeer.client.demand`
 
 Jobs that no runner could take tell orchestrators what to deploy. Published per work key, they reveal nothing about which orchestrators the application uses.
 
@@ -821,7 +844,7 @@ Jobs that no runner could take tell orchestrators what to deploy. Published per 
     "main": {
       "type": "record",
       "key": "any",
-      "description": "Demand the network did not meet in the window, per work key. Record key per §A.2.",
+      "description": "Demand the network did not meet in the window, per work key. Record key per §A.1.",
       "record": {
         "type": "object",
         "required": ["window", "policy", "producer", "rows"],
@@ -829,7 +852,8 @@ Jobs that no runner could take tell orchestrators what to deploy. Published per 
           "window": { "type": "ref", "ref": "network.livepeer.defs#window" },
           "policy": { "type": "ref", "ref": "network.livepeer.defs#policyStamp" },
           "producer": { "type": "ref", "ref": "network.livepeer.defs#producer" },
-          "rows": { "type": "array", "maxLength": 512, "items": { "type": "ref", "ref": "#row" } }
+          "rows": { "type": "array", "maxLength": 512, "items": { "type": "ref", "ref": "#row" } },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -850,7 +874,7 @@ Jobs that no runner could take tell orchestrators what to deploy. Published per 
 
 `excludedByPolicy` matters for the safety rails as much as for orchestrators. A rising count means an application's filter is too strict ([proposal §7.1](README.md#71-three-phases)).
 
-## A.14 `network.livepeer.probe.result` and `network.livepeer.probe.canaryReveal`
+## A.13 `network.livepeer.probe.result` and `network.livepeer.probe.canaryReveal`
 
 A probe result reuses the client observation row, adding three things:
 - the test profile, so readers can tell a short synthetic call from a sustained load test;
@@ -867,7 +891,7 @@ Probers should publish in `delayed` mode, so that a probe's paying address is no
     "main": {
       "type": "record",
       "key": "any",
-      "description": "Test traffic sent in the window. Record key per §A.2.",
+      "description": "Test traffic sent in the window. Record key per §A.1.",
       "record": {
         "type": "object",
         "required": ["window", "policy", "producer", "rows", "raw"],
@@ -877,7 +901,8 @@ Probers should publish in `delayed` mode, so that a probe's paying address is no
           "producer": { "type": "ref", "ref": "network.livepeer.defs#producer" },
           "vantage": { "type": "ref", "ref": "network.livepeer.defs#vantage" },
           "rows": { "type": "array", "maxLength": 2048, "items": { "type": "ref", "ref": "#row" } },
-          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" }
+          "raw": { "type": "ref", "ref": "network.livepeer.defs#rawCommitment" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -943,7 +968,8 @@ A canary reveal opens one commitment after the canary has been used. The canary 
           "orchestrator": { "type": "ref", "ref": "network.livepeer.defs#ethAddress" },
           "nonce": { "type": "string", "maxLength": 64 },
           "useEvidence": { "type": "string", "format": "uri", "description": "Signed evidence of use, published by whoever monitors the canary, under its own identity." },
-          "firstUsedAt": { "type": "string", "format": "datetime" }
+          "firstUsedAt": { "type": "string", "format": "datetime" },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     }
@@ -951,7 +977,7 @@ A canary reveal opens one commitment after the canary has been used. The canary 
 }
 ```
 
-## A.15 `network.livepeer.score.published`
+## A.14 `network.livepeer.score.published`
 
 Scores are sharded, because entries for every orchestrator, work key and vantage cluster can exceed both a reasonable array size and the 1 MB record limit.
 
@@ -976,7 +1002,8 @@ Scores are sharded, because entries for every orchestrator, work key and vantage
           "shard": { "type": "string", "maxLength": 64, "description": "Which slice of work keys and vantage clusters this shard covers." },
           "inputsUri": { "type": "string", "format": "uri", "description": "A content-addressed list of the record CIDs used." },
           "inputsHash": { "type": "string", "maxLength": 64, "description": "Hex SHA-256 of that list." },
-          "entries": { "type": "array", "maxLength": 2000, "items": { "type": "ref", "ref": "#entry" } }
+          "entries": { "type": "array", "maxLength": 2000, "items": { "type": "ref", "ref": "#entry" } },
+          "agentSig": { "type": "ref", "ref": "network.livepeer.defs#agentSig" }
         }
       }
     },
@@ -1006,7 +1033,7 @@ Scores are sharded, because entries for every orchestrator, work key and vantage
 }
 ```
 
-## A.16 Labels
+## A.15 Labels
 
 Scorers, probers and dedicated labelers publish judgments with AT Protocol's standard label mechanism (`com.atproto.label`). Labels are served by the labeler, not stored in repositories. Each label names:
 - its source, the labeler's DID;
